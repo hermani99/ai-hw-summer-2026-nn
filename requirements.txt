@@ -1,0 +1,11 @@
+torch
+torchvision
+datasets
+nbformat
+matplotlib
+numpy
+scikit-learn
+tqdm
+jupyter
+ipykernel
+pandas
