@@ -36,7 +36,13 @@ classic MNIST handwritten digit dataset:
 Both are demonstrated below (same 60,000 train / 10,000 test images). Training uses
 `torchvision.datasets.MNIST` as the primary pipeline since it plugs directly into
 `torch.utils.data.DataLoader`; the Hugging Face version is loaded and verified to
-match, and a helper is provided to train off of it instead if you'd like.
+match.
+
+**Split.** The 60,000-image training set is further split into 50,000 training /
+10,000 validation examples. The validation subset is what gets checked every epoch
+during training; the original 10,000-image test set is held out untouched and
+evaluated only once per model, after training finishes, to report an unbiased
+final accuracy.
 """)
 
 # ---------------------------------------------------------------------------
@@ -55,6 +61,7 @@ import torchvision
 from torchvision import transforms
 import matplotlib.pyplot as plt
 import pandas as pd
+from sklearn.metrics import accuracy_score
 from tqdm.auto import tqdm
 
 SEED = 42
@@ -148,15 +155,22 @@ assert tv_img.shape == hf_img.shape
 print(f"torchvision[0] label={tv_label}, HF[0] label={hf_label}, tensor shape={tuple(tv_img.shape)}")
 """)
 
-md("""### 2c. Choose the active data source and build DataLoaders
+md("""### 2c. Choose the active data source, split off a validation set, and build DataLoaders
 
 Set `DATA_SOURCE` to `\"torchvision\"` (default) or `\"huggingface\"` — everything
 downstream uses whichever is selected.
+
+The 60,000-image training set is split into a 50,000-image training subset and a
+10,000-image validation subset (`torch.utils.data.random_split`, seeded for
+reproducibility). `val_loader` stands in for the test set during training — it's
+what `train_model` checks every epoch — so the true `test_loader` stays untouched
+until each model has finished training.
 """)
 
 code(r"""
 DATA_SOURCE = "torchvision"  # or "huggingface"
 BATCH_SIZE = 128
+TRAIN_SPLIT_SIZE, VAL_SPLIT_SIZE = 50000, 10000
 
 _sources = {
     "torchvision": (train_dataset_tv, test_dataset_tv),
@@ -164,11 +178,18 @@ _sources = {
 }
 train_dataset, test_dataset = _sources[DATA_SOURCE]
 
-train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=0)
+train_subset, val_subset = torch.utils.data.random_split(
+    train_dataset, [TRAIN_SPLIT_SIZE, VAL_SPLIT_SIZE],
+    generator=torch.Generator().manual_seed(SEED),
+)
+
+train_loader = DataLoader(train_subset, batch_size=BATCH_SIZE, shuffle=True, num_workers=0)
+val_loader = DataLoader(val_subset, batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
 test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
 
 print(f"Active data source: {DATA_SOURCE}")
-print(f"Batches per epoch: train={len(train_loader)}, test={len(test_loader)}")
+print(f"Samples: train={len(train_subset)}, val={len(val_subset)}, test={len(test_dataset)}")
+print(f"Batches per epoch: train={len(train_loader)}, val={len(val_loader)}, test={len(test_loader)}")
 """)
 
 md("### 2d. Visualize a few samples")
@@ -185,7 +206,14 @@ plt.show()
 """)
 
 # ---------------------------------------------------------------------------
-md("## 3. Shared training utilities")
+md("""## 3. Shared training utilities
+
+`train_model` only ever sees `train_loader` and `val_loader` — training updates
+weights every batch, validation is checked every epoch purely for monitoring.
+It never touches the test set. `predict`, defined below, is what each model uses
+later (once, after training finishes) to generate predictions on the held-out
+test set — that's what section 7 compares across models.
+""")
 
 code(r"""
 def count_parameters(model):
@@ -224,31 +252,45 @@ def evaluate(model, loader, criterion, device):
     return running_loss / total, correct / total
 
 
-def train_model(model, train_loader, test_loader, epochs, lr, device, name="model"):
+@torch.no_grad()
+def predict(model, loader, device):
+    '''Runs model inference over a loader and returns (y_true, y_pred) as numpy arrays.'''
+    model.eval()
+    all_preds, all_labels = [], []
+    for images, labels in loader:
+        images = images.to(device)
+        logits = model(images)
+        preds = logits.argmax(dim=1).cpu()
+        all_preds.append(preds)
+        all_labels.append(labels)
+    return torch.cat(all_labels).numpy(), torch.cat(all_preds).numpy()
+
+
+def train_model(model, train_loader, val_loader, epochs, lr, device, name="model"):
     model.to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     criterion = nn.CrossEntropyLoss()
 
-    history = {"train_loss": [], "train_acc": [], "test_loss": [], "test_acc": []}
+    history = {"train_loss": [], "train_acc": [], "val_loss": [], "val_acc": []}
     start = time.time()
     for epoch in tqdm(range(1, epochs + 1), desc=name):
         train_loss, train_acc = train_one_epoch(model, train_loader, optimizer, criterion, device)
-        test_loss, test_acc = evaluate(model, test_loader, criterion, device)
+        val_loss, val_acc = evaluate(model, val_loader, criterion, device)
 
         history["train_loss"].append(train_loss)
         history["train_acc"].append(train_acc)
-        history["test_loss"].append(test_loss)
-        history["test_acc"].append(test_acc)
+        history["val_loss"].append(val_loss)
+        history["val_acc"].append(val_acc)
         print(f"[{name}] epoch {epoch}/{epochs} "
               f"train_loss={train_loss:.4f} train_acc={train_acc:.4f} "
-              f"test_loss={test_loss:.4f} test_acc={test_acc:.4f}")
+              f"val_loss={val_loss:.4f} val_acc={val_acc:.4f}")
     elapsed = time.time() - start
 
     return {
         "name": name,
         "history": history,
-        "final_test_acc": history["test_acc"][-1],
-        "best_test_acc": max(history["test_acc"]),
+        "final_val_acc": history["val_acc"][-1],
+        "best_val_acc": max(history["val_acc"]),
         "params": count_parameters(model),
         "train_seconds": elapsed,
     }
@@ -260,13 +302,13 @@ def plot_history(result):
 
     fig, axes = plt.subplots(1, 2, figsize=(11, 4))
     axes[0].plot(epochs, history["train_loss"], label="train")
-    axes[0].plot(epochs, history["test_loss"], label="test")
+    axes[0].plot(epochs, history["val_loss"], label="val")
     axes[0].set_title(f"{result['name']} — loss")
     axes[0].set_xlabel("epoch")
     axes[0].legend()
 
     axes[1].plot(epochs, history["train_acc"], label="train")
-    axes[1].plot(epochs, history["test_acc"], label="test")
+    axes[1].plot(epochs, history["val_acc"], label="val")
     axes[1].set_title(f"{result['name']} — accuracy")
     axes[1].set_xlabel("epoch")
     axes[1].legend()
@@ -308,7 +350,7 @@ print(f"Parameters: {count_parameters(mlp):,}")
 """)
 
 code(r"""
-mlp_result = train_model(mlp, train_loader, test_loader, epochs=EPOCHS, lr=1e-3, device=DEVICE, name="Shallow MLP")
+mlp_result = train_model(mlp, train_loader, val_loader, epochs=EPOCHS, lr=1e-3, device=DEVICE, name="Shallow MLP")
 results.append(mlp_result)
 plot_history(mlp_result)
 """)
@@ -350,7 +392,7 @@ print(f"Parameters: {count_parameters(cnn):,}")
 """)
 
 code(r"""
-cnn_result = train_model(cnn, train_loader, test_loader, epochs=EPOCHS, lr=1e-3, device=DEVICE, name="CNN")
+cnn_result = train_model(cnn, train_loader, val_loader, epochs=EPOCHS, lr=1e-3, device=DEVICE, name="CNN")
 results.append(cnn_result)
 plot_history(cnn_result)
 """)
@@ -419,14 +461,37 @@ print(f"Parameters: {count_parameters(transformer):,}")
 
 code(r"""
 transformer_result = train_model(
-    transformer, train_loader, test_loader, epochs=EPOCHS, lr=3e-4, device=DEVICE, name="Transformer Encoder"
+    transformer, train_loader, val_loader, epochs=EPOCHS, lr=3e-4, device=DEVICE, name="Transformer Encoder"
 )
 results.append(transformer_result)
 plot_history(transformer_result)
 """)
 
 # ---------------------------------------------------------------------------
-md("## 7. Comparison")
+md("""## 7. Predict on the held-out test set, then compare
+
+Each trained model predicts on `test_loader` — the 10,000 images none of them have
+seen, in training or validation — exactly once, via `predict()`. Accuracy for the
+comparison table below is computed directly from those predictions with
+`sklearn.metrics.accuracy_score(y_true, y_pred)`, not from a separate loss/accuracy
+pass, so the number you see is literally "how many of its own predictions matched
+the true label."
+""")
+
+code(r"""
+models_by_name = {
+    "Shallow MLP": mlp,
+    "CNN": cnn,
+    "Transformer Encoder": transformer,
+}
+
+predictions = {}
+for name, trained_model in models_by_name.items():
+    y_true, y_pred = predict(trained_model, test_loader, DEVICE)
+    predictions[name] = (y_true, y_pred)
+    acc = accuracy_score(y_true, y_pred)
+    print(f"{name}: held-out test accuracy = {acc:.4f}")
+""")
 
 code(r"""
 summary_df = pd.DataFrame([
@@ -434,8 +499,8 @@ summary_df = pd.DataFrame([
         "model": r["name"],
         "params": r["params"],
         "train_seconds": round(r["train_seconds"], 1),
-        "final_test_acc": round(r["final_test_acc"], 4),
-        "best_test_acc": round(r["best_test_acc"], 4),
+        "best_val_acc": round(r["best_val_acc"], 4),
+        "test_acc": round(accuracy_score(*predictions[r["name"]]), 4),
     }
     for r in results
 ])
@@ -445,8 +510,8 @@ summary_df
 code(r"""
 fig, axes = plt.subplots(1, 2, figsize=(11, 4))
 
-axes[0].bar(summary_df["model"], summary_df["best_test_acc"], color=["#4C72B0", "#55A868", "#C44E52"])
-axes[0].set_title("Best test accuracy")
+axes[0].bar(summary_df["model"], summary_df["test_acc"], color=["#4C72B0", "#55A868", "#C44E52"])
+axes[0].set_title("Held-out test accuracy")
 axes[0].set_ylim(0.9, 1.0)
 axes[0].tick_params(axis="x", rotation=15)
 
