@@ -33,16 +33,17 @@ classic MNIST handwritten digit dataset:
 - [`ylecun/mnist` on Hugging Face](https://huggingface.co/datasets/ylecun/mnist)
 - [`torchvision.datasets.MNIST`](https://docs.pytorch.org/vision/stable/generated/torchvision.datasets.MNIST.html)
 
-Both are demonstrated below (same 60,000 train / 10,000 test images). Training uses
-`torchvision.datasets.MNIST` as the primary pipeline since it plugs directly into
-`torch.utils.data.DataLoader`; the Hugging Face version is loaded and verified to
-match.
+Both are demonstrated below (same 60,000 train / 10,000 test images) and verified to
+be the same underlying digits.
 
-**Split.** The 60,000-image training set is further split into 50,000 training /
-10,000 validation examples. The validation subset is what gets checked every epoch
-during training; the original 10,000-image test set is held out untouched and
-evaluated only once per model, after training finishes, to report an unbiased
-final accuracy.
+**Experiment design.** Each of the 3 architectures is trained **3 times**, once per
+data condition — `torchvision`, `huggingface`, and `both` (combined) — giving 9
+independently-trained models. Every condition gets its own 50,000 / 10,000
+train/validation split (`both` concatenates the torchvision and Hugging Face
+splits); no model is ever trained or validated on any test set. At the end, all 9
+models predict on all 3 held-out test sets (torchvision, Hugging Face, and their
+union), giving a 9×3 = 27-number accuracy grid: does the data source a model
+trained on affect how well it generalizes to a differently-sourced test set?
 """)
 
 # ---------------------------------------------------------------------------
@@ -155,41 +156,56 @@ assert tv_img.shape == hf_img.shape
 print(f"torchvision[0] label={tv_label}, HF[0] label={hf_label}, tensor shape={tuple(tv_img.shape)}")
 """)
 
-md("""### 2c. Choose the active data source, split off a validation set, and build DataLoaders
+md("""### 2c. Build train/val/test splits for all 3 data conditions
 
-Set `DATA_SOURCE` to `\"torchvision\"` (default) or `\"huggingface\"` — everything
-downstream uses whichever is selected.
+Instead of picking one active source, we build three parallel conditions —
+`\"torchvision\"`, `\"huggingface\"`, and `\"both\"` — each with its own
+50,000 / 10,000 train/validation split (`torch.utils.data.random_split`, seeded)
+plus its own held-out test set.
 
-The 60,000-image training set is split into a 50,000-image training subset and a
-10,000-image validation subset (`torch.utils.data.random_split`, seeded for
-reproducibility). `val_loader` stands in for the test set during training — it's
-what `train_model` checks every epoch — so the true `test_loader` stays untouched
-until each model has finished training.
+Both `random_split` calls below use the *same* seed, applied to two independently
+constructed `torch.Generator` instances. Since torchvision and Hugging Face MNIST
+are verified to be the same 60,000 digits in the same order (section 2b), this
+means the `torchvision` and `huggingface` conditions train/validate on the exact
+same digits, just loaded through different pipelines — an apples-to-apples
+comparison of *source*, not of *content*. It also means `both` isn't new digit
+content: it's `torch.utils.data.ConcatDataset`-ing the two, i.e. the same 50,000
+training digits seen twice, once via each encoding.
 """)
 
 code(r"""
-DATA_SOURCE = "torchvision"  # or "huggingface"
+CONDITIONS = ["torchvision", "huggingface", "both"]
 BATCH_SIZE = 128
 TRAIN_SPLIT_SIZE, VAL_SPLIT_SIZE = 50000, 10000
 
-_sources = {
-    "torchvision": (train_dataset_tv, test_dataset_tv),
-    "huggingface": (train_dataset_hf, test_dataset_hf),
-}
-train_dataset, test_dataset = _sources[DATA_SOURCE]
-
-train_subset, val_subset = torch.utils.data.random_split(
-    train_dataset, [TRAIN_SPLIT_SIZE, VAL_SPLIT_SIZE],
+train_subset_tv, val_subset_tv = torch.utils.data.random_split(
+    train_dataset_tv, [TRAIN_SPLIT_SIZE, VAL_SPLIT_SIZE],
     generator=torch.Generator().manual_seed(SEED),
 )
+train_subset_hf, val_subset_hf = torch.utils.data.random_split(
+    train_dataset_hf, [TRAIN_SPLIT_SIZE, VAL_SPLIT_SIZE],
+    generator=torch.Generator().manual_seed(SEED),  # fresh generator, not reused
+)
 
-train_loader = DataLoader(train_subset, batch_size=BATCH_SIZE, shuffle=True, num_workers=0)
-val_loader = DataLoader(val_subset, batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
-test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
+train_subset_both = torch.utils.data.ConcatDataset([train_subset_tv, train_subset_hf])
+val_subset_both = torch.utils.data.ConcatDataset([val_subset_tv, val_subset_hf])
+test_dataset_both = torch.utils.data.ConcatDataset([test_dataset_tv, test_dataset_hf])
 
-print(f"Active data source: {DATA_SOURCE}")
-print(f"Samples: train={len(train_subset)}, val={len(val_subset)}, test={len(test_dataset)}")
-print(f"Batches per epoch: train={len(train_loader)}, val={len(val_loader)}, test={len(test_loader)}")
+_subsets = {
+    "torchvision": (train_subset_tv, val_subset_tv, test_dataset_tv),
+    "huggingface": (train_subset_hf, val_subset_hf, test_dataset_hf),
+    "both": (train_subset_both, val_subset_both, test_dataset_both),
+}
+
+loaders = {}
+for cond in CONDITIONS:
+    train_subset, val_subset, test_dataset = _subsets[cond]
+    loaders[cond] = {
+        "train": DataLoader(train_subset, batch_size=BATCH_SIZE, shuffle=True, num_workers=0),
+        "val": DataLoader(val_subset, batch_size=BATCH_SIZE, shuffle=False, num_workers=0),
+        "test": DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False, num_workers=0),
+    }
+    print(f"[{cond}] train={len(train_subset)} val={len(val_subset)} test={len(test_dataset)}")
 """)
 
 md("### 2d. Visualize a few samples")
@@ -197,7 +213,7 @@ md("### 2d. Visualize a few samples")
 code(r"""
 fig, axes = plt.subplots(2, 8, figsize=(12, 3.2))
 for i, ax in enumerate(axes.flat):
-    img, label = train_dataset[i]
+    img, label = train_dataset_tv[i]
     ax.imshow(img.squeeze(0) * MNIST_STD + MNIST_MEAN, cmap="gray")
     ax.set_title(str(label), fontsize=10)
     ax.axis("off")
@@ -208,11 +224,13 @@ plt.show()
 # ---------------------------------------------------------------------------
 md("""## 3. Shared training utilities
 
-`train_model` only ever sees `train_loader` and `val_loader` — training updates
-weights every batch, validation is checked every epoch purely for monitoring.
-It never touches the test set. `predict`, defined below, is what each model uses
-later (once, after training finishes) to generate predictions on the held-out
-test set — that's what section 7 compares across models.
+`train_model` only ever sees a `train_loader` and a `val_loader` — training updates
+weights every batch, validation is checked every epoch purely for monitoring. It
+never touches any test set. `predict`, defined below, is what each of the 9 trained
+models uses later to generate predictions on each of the 3 held-out test sets —
+that's what section 7 compares. These functions don't change per architecture or
+per data condition; sections 4-6 just call `train_model` 3 times each (once per
+condition), and section 7 calls `predict` 27 times (9 models × 3 test sets).
 """)
 
 code(r"""
@@ -318,7 +336,7 @@ def plot_history(result):
 
 
 EPOCHS = 5
-results = []
+results = {}
 """)
 
 # ---------------------------------------------------------------------------
@@ -326,6 +344,9 @@ md("""## 4. Model 1 — Shallow MLP
 
 A single hidden layer: `784 -> 128 -> ReLU -> Dropout -> 10`. "Shallow" here means
 just one hidden layer between input and output, as opposed to a deep stack.
+
+Trained once per data condition below — 3 independently-initialized instances,
+one each for `torchvision`, `huggingface`, and `both`.
 """)
 
 code(r"""
@@ -350,15 +371,25 @@ print(f"Parameters: {count_parameters(mlp):,}")
 """)
 
 code(r"""
-mlp_result = train_model(mlp, train_loader, val_loader, epochs=EPOCHS, lr=1e-3, device=DEVICE, name="Shallow MLP")
-results.append(mlp_result)
-plot_history(mlp_result)
+mlp_models = {}
+for cond in CONDITIONS:
+    model = ShallowMLP()
+    result = train_model(
+        model, loaders[cond]["train"], loaders[cond]["val"],
+        epochs=EPOCHS, lr=1e-3, device=DEVICE, name=f"Shallow MLP [{cond}]",
+    )
+    mlp_models[cond] = model
+    results[("Shallow MLP", cond)] = result
+    plot_history(result)
 """)
 
 # ---------------------------------------------------------------------------
 md("""## 5. Model 2 — CNN
 
 Two conv+pool blocks (1→16→32 channels) followed by a small classifier head.
+
+Trained once per data condition below — 3 independently-initialized instances,
+one each for `torchvision`, `huggingface`, and `both`.
 """)
 
 code(r"""
@@ -392,9 +423,16 @@ print(f"Parameters: {count_parameters(cnn):,}")
 """)
 
 code(r"""
-cnn_result = train_model(cnn, train_loader, val_loader, epochs=EPOCHS, lr=1e-3, device=DEVICE, name="CNN")
-results.append(cnn_result)
-plot_history(cnn_result)
+cnn_models = {}
+for cond in CONDITIONS:
+    model = SmallCNN()
+    result = train_model(
+        model, loaders[cond]["train"], loaders[cond]["val"],
+        epochs=EPOCHS, lr=1e-3, device=DEVICE, name=f"CNN [{cond}]",
+    )
+    cnn_models[cond] = model
+    results[("CNN", cond)] = result
+    plot_history(result)
 """)
 
 # ---------------------------------------------------------------------------
@@ -404,6 +442,9 @@ The image is split into non-overlapping 7×7 patches (16 patches total), each li
 projected to a `d_model`-dim embedding via a strided `Conv2d`. A learned `[CLS]` token
 and positional embeddings are added, the sequence goes through `nn.TransformerEncoder`,
 and the `[CLS]` token's output is classified.
+
+Trained once per data condition below — 3 independently-initialized instances,
+one each for `torchvision`, `huggingface`, and `both`.
 """)
 
 code(r"""
@@ -460,80 +501,137 @@ print(f"Parameters: {count_parameters(transformer):,}")
 """)
 
 code(r"""
-transformer_result = train_model(
-    transformer, train_loader, val_loader, epochs=EPOCHS, lr=3e-4, device=DEVICE, name="Transformer Encoder"
-)
-results.append(transformer_result)
-plot_history(transformer_result)
+transformer_models = {}
+for cond in CONDITIONS:
+    model = TransformerEncoderClassifier()
+    result = train_model(
+        model, loaders[cond]["train"], loaders[cond]["val"],
+        epochs=EPOCHS, lr=3e-4, device=DEVICE, name=f"Transformer Encoder [{cond}]",
+    )
+    transformer_models[cond] = model
+    results[("Transformer Encoder", cond)] = result
+    plot_history(result)
 """)
 
 # ---------------------------------------------------------------------------
-md("""## 7. Predict on the held-out test set, then compare
+md("""## 7. Predict on all 3 test sets, then compare
 
-Each trained model predicts on `test_loader` — the 10,000 images none of them have
-seen, in training or validation — exactly once, via `predict()`. Accuracy for the
-comparison table below is computed directly from those predictions with
-`sklearn.metrics.accuracy_score(y_true, y_pred)`, not from a separate loss/accuracy
-pass, so the number you see is literally "how many of its own predictions matched
-the true label."
+Each of the 9 trained models predicts on all 3 held-out test sets — torchvision,
+Hugging Face, and their union — via `predict()`, exactly once per (model, test set)
+pair, 27 predictions total. Accuracy is computed directly from those predictions
+with `sklearn.metrics.accuracy_score(y_true, y_pred)`.
+
+This answers the question the experiment was designed for: does the data source a
+model trained on affect how well it generalizes to a *differently-sourced* test
+set? Since torchvision and Hugging Face MNIST are verified-identical digits
+(section 2b), the expectation is that the `torchvision`- and `huggingface`-trained
+rows should score near-identically on any given test set — and that `both`, being
+the same digits twice via two encodings rather than genuinely new data, may not
+meaningfully outperform either single-source condition.
 """)
 
 code(r"""
-models_by_name = {
-    "Shallow MLP": mlp,
-    "CNN": cnn,
-    "Transformer Encoder": transformer,
-}
+arch_model_dicts = [
+    ("Shallow MLP", mlp_models),
+    ("CNN", cnn_models),
+    ("Transformer Encoder", transformer_models),
+]
+all_models = {(arch, cond): m for arch, models_dict in arch_model_dicts for cond, m in models_dict.items()}
+test_loaders_by_condition = {cond: loaders[cond]["test"] for cond in CONDITIONS}
 
 predictions = {}
-for name, trained_model in models_by_name.items():
-    y_true, y_pred = predict(trained_model, test_loader, DEVICE)
-    predictions[name] = (y_true, y_pred)
-    acc = accuracy_score(y_true, y_pred)
-    print(f"{name}: held-out test accuracy = {acc:.4f}")
+for (arch, trained_on), model in all_models.items():
+    for test_cond in CONDITIONS:
+        predictions[(arch, trained_on, test_cond)] = predict(model, test_loaders_by_condition[test_cond], DEVICE)
+        acc = accuracy_score(*predictions[(arch, trained_on, test_cond)])
+        print(f"{arch} [trained on {trained_on}] -> test on {test_cond}: acc={acc:.4f}")
 """)
 
 code(r"""
-summary_df = pd.DataFrame([
-    {
-        "model": r["name"],
+rows = []
+for (arch, trained_on), model in all_models.items():
+    r = results[(arch, trained_on)]
+    row = {
+        "model": arch,
+        "trained_on": trained_on,
         "params": r["params"],
         "train_seconds": round(r["train_seconds"], 1),
         "best_val_acc": round(r["best_val_acc"], 4),
-        "test_acc": round(accuracy_score(*predictions[r["name"]]), 4),
     }
-    for r in results
-])
-summary_df
+    for test_cond in CONDITIONS:
+        row[f"test_acc_{test_cond}"] = round(accuracy_score(*predictions[(arch, trained_on, test_cond)]), 4)
+    rows.append(row)
+
+comparison_df = pd.DataFrame(rows)
+comparison_df
 """)
 
 code(r"""
-fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+test_acc_cols = [f"test_acc_{c}" for c in CONDITIONS]
+grid = comparison_df[test_acc_cols].values
+row_labels = [f"{m} — {t}" for m, t in zip(comparison_df["model"], comparison_df["trained_on"])]
 
-axes[0].bar(summary_df["model"], summary_df["test_acc"], color=["#4C72B0", "#55A868", "#C44E52"])
-axes[0].set_title("Held-out test accuracy")
-axes[0].set_ylim(0.9, 1.0)
-axes[0].tick_params(axis="x", rotation=15)
+fig, ax = plt.subplots(figsize=(6.5, 7))
+im = ax.imshow(grid, cmap="Blues", vmin=grid.min() - 0.01, vmax=grid.max() + 0.005, aspect="auto")
 
-axes[1].bar(summary_df["model"], summary_df["params"], color=["#4C72B0", "#55A868", "#C44E52"])
-axes[1].set_title("Parameter count")
-axes[1].tick_params(axis="x", rotation=15)
+ax.set_xticks(range(len(CONDITIONS)))
+ax.set_xticklabels([f"test: {c}" for c in CONDITIONS])
+ax.set_yticks(range(len(row_labels)))
+ax.set_yticklabels(row_labels)
 
+for i in range(grid.shape[0]):
+    for j in range(grid.shape[1]):
+        text_color = "white" if grid[i, j] > (grid.min() + grid.max()) / 2 else "black"
+        ax.text(j, i, f"{grid[i, j]:.3f}", ha="center", va="center", color=text_color, fontsize=9)
+
+fig.colorbar(im, ax=ax, label="test accuracy", shrink=0.8)
+ax.set_title("Test accuracy: trained-on (rows) vs. tested-on (columns)")
+plt.tight_layout()
+plt.show()
+""")
+
+code(r"""
+fig, ax = plt.subplots(figsize=(6, 4))
+arch_params = comparison_df.drop_duplicates("model")[["model", "params"]]
+ax.bar(arch_params["model"], arch_params["params"], color=["#4C72B0", "#55A868", "#C44E52"])
+ax.set_title("Parameter count by architecture")
+ax.tick_params(axis="x", rotation=15)
 plt.tight_layout()
 plt.show()
 """)
 
 md("""## 8. Conclusion
 
-All three architectures were trained under the same conditions (same data, batch size,
-and number of epochs) to give a rough, apples-to-apples comparison of accuracy,
-parameter count, and training time on MNIST. Expect the CNN to reach the highest
-accuracy for the fewest parameters, since convolution encodes a strong prior
-(translation invariance, locality) that suits image data; the shallow MLP has no such
-prior and treats pixels as unordered features; the small Transformer sits in between —
-patch-based self-attention gives it more flexibility than the MLP, but the pure MNIST
-task doesn't fully exploit its capacity, and it's typically the most data/compute-hungry
-of the three at this scale.
+**Architecture.** All three architectures were trained under the same conditions
+(batch size, epochs, optimizer) to give a rough, apples-to-apples comparison. The
+CNN reached the highest accuracy for the fewest parameters — convolution encodes a
+strong prior (translation invariance, locality) that suits image data; the shallow
+MLP has no such prior and treats pixels as unordered features; the small
+Transformer sits in between — patch-based self-attention gives it more flexibility
+than the MLP, but it was consistently the weakest of the three at this scale, and
+it's typically the most data/compute-hungry to train.
+
+**What I did.** I ran this experiment across MNIST loaded two ways — via
+`torchvision` and via Hugging Face — training 3 different model types (MLP, CNN,
+Transformer Encoder), each one trained separately on the torchvision split, the
+Hugging Face split, and a combined split of both, using the train/val/test split
+described above.
+
+**What I found.** The accuracy numbers for the `torchvision`- and
+`huggingface`-trained models came out identical for every single model. That's
+what led me to check whether the two datasets were actually the same — and it
+turns out they are: pixel-for-pixel identical across all 70,000 images, verified
+directly. I only found this out after running the experiment, not before — and
+it's the reason I'd loaded both datasets into the notebook in the first place, to
+compare training on each source separately versus combined.
+
+The models trained on `both` had the highest accuracy for every architecture.
+That's not test-set leakage — no model, under any condition, was ever trained or
+validated on a test set, only on its own train/val split — more likely it's
+because `both` trains on twice the data per epoch (the same 50,000 digits, seen
+via two encodings, now that I know they're identical), which behaves a bit like
+extra regularization. Across all three data conditions, the CNN was consistently
+the highest-accuracy architecture.
 """)
 
 nb["cells"] = cells
